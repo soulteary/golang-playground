@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func testingOptions(t *testing.T) func(s *server) error {
 		s.db = &inMemStore{}
 		s.log = testLogger{t}
 		var err error
-		s.examples, err = newExamplesHandler(false, time.Now())
+		s.examples, err = newExamplesHandler(time.Now())
 		if err != nil {
 			return err
 		}
@@ -61,48 +62,26 @@ func TestEdit(t *testing.T) {
 		t.Fatalf("s.dbPutSnippet(context.Background(), %+v, %+v): %v", id, snip, err)
 	}
 
-	testCases := []struct {
-		desc       string
-		method     string
-		url        string
-		statusCode int
-		headers    map[string]string
-		respBody   []byte
-	}{
-		{"OPTIONS no-op", http.MethodOptions, "https://play.golang.org/p/foo", http.StatusOK, nil, nil},
-		{"foo.play.golang.org to play.golang.org", http.MethodGet, "https://foo.play.golang.org", http.StatusFound, map[string]string{"Location": "https://play.golang.org"}, nil},
-		{"Non-existent page", http.MethodGet, "https://play.golang.org/foo", http.StatusNotFound, nil, nil},
-		{"Unknown snippet", http.MethodGet, "https://play.golang.org/p/foo", http.StatusNotFound, nil, nil},
-		{"Existing snippet", http.MethodGet, "https://play.golang.org/p/" + id, http.StatusFound, nil, nil},
-		{"Plaintext snippet", http.MethodGet, "https://play.golang.org/p/" + id + ".go", http.StatusOK, nil, barBody},
-		{"Download snippet", http.MethodGet, "https://play.golang.org/p/" + id + ".go?download=true", http.StatusOK, map[string]string{"Content-Disposition": fmt.Sprintf(`attachment; filename="%s.go"`, id)}, barBody},
-	}
-
-	for _, tc := range testCases {
-		req := httptest.NewRequest(tc.method, tc.url, nil)
-		w := httptest.NewRecorder()
-		s.handleEdit(w, req)
-		resp := w.Result()
-		corsHeader := "Access-Control-Allow-Origin"
-		if got, want := resp.Header.Get(corsHeader), "*"; got != want {
-			t.Errorf("%s: %q header: got %q; want %q", tc.desc, corsHeader, got, want)
-		}
-		if got, want := resp.StatusCode, tc.statusCode; got != want {
-			t.Errorf("%s: got unexpected status code %d; want %d", tc.desc, got, want)
-		}
-		for k, v := range tc.headers {
-			if got, want := resp.Header.Get(k), v; got != want {
-				t.Errorf("Got header value %q of %q; want %q", k, got, want)
+	// The self-hosted fork always serves the local editor. A snippet-like
+	// path must not expose stored code, trigger a download or redirect away.
+	for _, path := range []string{"https://play.golang.org/", "https://foo.play.golang.org/", "https://play.golang.org/foo", "https://play.golang.org/p/foo", "https://play.golang.org/p/bar", "https://play.golang.org/p/bar.go", "https://play.golang.org/p/bar.go?download=true"} {
+		for _, method := range []string{http.MethodGet, http.MethodOptions} {
+			rec := httptest.NewRecorder()
+			s.handleEdit(rec, httptest.NewRequest(method, path, nil))
+			if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+				t.Errorf("%s %s: status %d headers %v", method, path, rec.Code, rec.Header())
 			}
-		}
-		if tc.respBody != nil {
-			defer resp.Body.Close()
-			b, err := ioutil.ReadAll(resp.Body)
-			if err != nil {
-				t.Errorf("%s: ioutil.ReadAll(resp.Body): %v", tc.desc, err)
+			if rec.Header().Get("Location") != "" || rec.Header().Get("Content-Disposition") != "" {
+				t.Errorf("unexpected redirect or download for %s", path)
 			}
-			if !bytes.Equal(b, tc.respBody) {
-				t.Errorf("%s: got unexpected body %q; want %q", tc.desc, b, tc.respBody)
+			if method == http.MethodOptions {
+				if rec.Body.Len() != 0 {
+					t.Errorf("preflight returned a body for %s", path)
+				}
+				continue
+			}
+			if rec.Header().Get("Content-Type") != "text/html; charset=utf-8" || !strings.Contains(rec.Body.String(), "<html") || strings.Contains(rec.Body.String(), string(barBody)) {
+				t.Errorf("unexpected editor response for %s", path)
 			}
 		}
 	}
@@ -162,7 +141,7 @@ func TestCommandHandler(t *testing.T) {
 		s.log = newStdLogger()
 		s.cache = new(inMemCache)
 		var err error
-		s.examples, err = newExamplesHandler(false, time.Now())
+		s.examples, err = newExamplesHandler(time.Now())
 		if err != nil {
 			return err
 		}

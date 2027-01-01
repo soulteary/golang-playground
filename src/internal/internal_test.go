@@ -12,6 +12,7 @@ import (
 
 func TestPeriodicallyDo(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	didWork := make(chan time.Time, 2)
 	done := make(chan interface{})
 	go func() {
